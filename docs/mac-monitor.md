@@ -15,3 +15,14 @@ Tested with an X2D and AMS 2 Pro in cloud mode on Apple Silicon after a print.
 For live video use Device → Camera → Play in Studio. On the test machine no SD
 card was reported, the recording directory returned no MP4s and RTSP was disabled.
 Studio playback still worked. This command does not launch the MCP server.
+
+## One camera frame
+
+With Studio's camera tools already configured and ffmpeg on PATH, run
+`python3 scripts/mac_camera.py frame.jpg` to create a private JPEG or use
+`python3 scripts/mac_camera.py -` for a binary pipe. Choose a new file each time.
+This uses Studio's existing camera session configuration and may use Bambu Cloud.
+It requires a matching device entry in Studio's cameratools/url.txt. Never share that file.
+It doesn't enable streaming, change the light, or fall back to an old recording.
+The installed helper requires macOS shared memory access. Tested with the Studio
+viewer stopped. The helper can stop working if the session expires.
