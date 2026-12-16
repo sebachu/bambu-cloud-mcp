@@ -56,6 +56,7 @@ function monitor() {
     if (error) { console.error(error); process.exitCode=1 }
     client.end(true)
   }
+  process.stdout.on('error',e=>finish(e.code==='EPIPE' ? undefined : 'Output failed.'))
   function arm() {
     clearTimeout(timer)
     timer=setTimeout(()=>finish('No fresh full printer report in 30 seconds.'),30000)
