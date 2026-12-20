@@ -1,4 +1,5 @@
 import * as mqtt from "mqtt";
+import { readFileSync } from "node:fs";
 import type { PrinterStatus } from "./types.js";
 import { getCloudAgent } from "./cloud-agent.js";
 import {
@@ -22,6 +23,17 @@ export interface MQTTConfig {
 export function isPreparing(status: any): boolean {
   return status?.gcode_state === "PREPARE" ||
     (status?.gcode_state === "RUNNING" && Number(status?.mc_percent) === 0);
+}
+
+/** Verify both the manufacturer's LAN CA and the configured printer identity when a CA is supplied. */
+export function mqttTlsOptions(deviceId: string, caFile = process.env.BAMBU_MQTT_CA): mqtt.IClientOptions & Pick<import("node:tls").ConnectionOptions, "checkServerIdentity"> {
+  if (!caFile) return { rejectUnauthorized: false }; // Preserve existing setups until explicitly configured.
+  return {
+    ca: readFileSync(caFile),
+    rejectUnauthorized: true,
+    checkServerIdentity: (_hostname, cert) =>
+      deviceId && cert.subject.CN === deviceId ? undefined : new Error("Unexpected Bambu printer certificate identity"),
+  };
 }
 
 export class BambuMQTTClient {
@@ -50,6 +62,7 @@ export class BambuMQTTClient {
       this.connected = false;
     }
 
+    const tls = mqttTlsOptions(this.config.deviceId);
     return new Promise((resolve, reject) => {
       let settled = false;
 
@@ -71,7 +84,7 @@ export class BambuMQTTClient {
         protocol: "mqtts",
         username: this.config.username,
         password: this.config.password,
-        rejectUnauthorized: false,
+        ...tls,
         reconnectPeriod: 0,
         connectTimeout: 10000,
       };
