@@ -1,6 +1,8 @@
+import net from "node:net";
 import * as mqtt from "mqtt";
 import type { PrinterStatus } from "./types.js";
 import { getCloudAgent } from "./cloud-agent.js";
+import { insecureTls, printerTlsOptions, tlsFailureHint } from "./printer-ca.js";
 import {
   firstSignedSequenceId, getSigningMaterial, SETUP_HINT, signedEnvelope, trustInstallBody,
 } from "./signing.js";
@@ -14,6 +16,16 @@ export interface MQTTConfig {
   model?: string;
 }
 
+/**
+ * True while a job is still getting ready (homing/heating): the printer reports
+ * PREPARE, or RUNNING before any progress. A control command sent in this window
+ * can be accepted yet not carried out until the job is further along.
+ */
+export function isPreparing(status: any): boolean {
+  return status?.gcode_state === "PREPARE" ||
+    (status?.gcode_state === "RUNNING" && Number(status?.mc_percent) === 0);
+}
+
 export class BambuMQTTClient {
   private client: mqtt.MqttClient | null = null;
   private config: MQTTConfig;
@@ -21,6 +33,8 @@ export class BambuMQTTClient {
   private connected: boolean = false;
   private lastStatus: PrinterStatus = {};
   private lastStatusTime: number = 0;
+  private inspectionStatus: PrinterStatus | null = null;
+  private lastAmsTime = 0;
   private signedSequenceId: number = firstSignedSequenceId();
   private signingTrustInstalled = false;
   private signingTrustChecked = false;
@@ -30,6 +44,8 @@ export class BambuMQTTClient {
   }
 
   async connect(): Promise<void> {
+    // throws for a printer without a serial, before any socket opens
+    const tlsOptions = printerTlsOptions(this.config.deviceId) as mqtt.IClientOptions; // mqtt.js passes them to tls.connect
     if (this.client) {
       try {
         this.client.end(true);
@@ -59,7 +75,7 @@ export class BambuMQTTClient {
         protocol: "mqtts",
         username: this.config.username,
         password: this.config.password,
-        rejectUnauthorized: false,
+        ...tlsOptions,
         reconnectPeriod: 0,
         connectTimeout: 10000,
       };
@@ -67,7 +83,12 @@ export class BambuMQTTClient {
       this.client = mqtt.connect(options);
 
       this.client.on("connect", () => {
-        if (settled) return;
+        if (settled) {
+          // mqtt.js reconnected by itself (e.g. another client took the printer's connection): mark it usable again
+          this.connected = true;
+          console.error(`MQTT reconnected to ${this.config.host}`);
+          return;
+        }
         settled = true;
         clearTimeout(overallTimeout);
         this.connected = true;
@@ -92,8 +113,14 @@ export class BambuMQTTClient {
           const data = JSON.parse(payload.toString());
           const status = data.print || data.mc_print;
           if (status) {
-            this.lastStatus = { ...this.lastStatus, ...status };
-            this.lastStatusTime = Date.now();
+            if (typeof status.gcode_state === "string" && !["IDLE", "FINISH"].includes(status.gcode_state)) this.inspectionStatus = null;
+            if (data.print === status && status.command === "push_status" &&
+                typeof status.gcode_state === "string" && Number.isInteger(status.home_flag) &&
+                Number.isFinite(status.print_error) && Number.isFinite(status.nozzle_target_temper) &&
+                Number.isFinite(status.bed_target_temper)) {
+              this.inspectionStatus = { ...status, _cached_at: new Date().toISOString() };
+            }
+            this.mergeReport(status);
           }
         } catch {}
       });
@@ -113,6 +140,7 @@ export class BambuMQTTClient {
 
       this.client.on("close", () => {
         this.connected = false;
+        this.inspectionStatus = null;
         if (!settled) {
           settled = true;
           clearTimeout(overallTimeout);
@@ -130,18 +158,20 @@ export class BambuMQTTClient {
 
       this.client.on("reconnect", () => {
         console.error(`MQTT reconnecting to ${this.config.host}...`);
+        insecureTls(); // mqtt.js reconnects with the same options, so warn again when they are unverified
       });
     });
   }
 
   private enhanceError(err: Error): Error {
-    const msg = err.message || "";
+    const msg = tlsFailureHint(err) || "";
     if (msg.includes("ECONNRESET") || msg.includes("connack timeout")) {
       return new Error(
         `${msg}. Bambu printers allow only one MQTT client — close BambuStudio, OrcaSlicer, or Home Assistant and retry.`,
+        { cause: err },
       );
     }
-    return err;
+    return msg === err.message ? err : new Error(msg, { cause: err });
   }
 
   disconnect(): void {
@@ -149,6 +179,7 @@ export class BambuMQTTClient {
       this.client.end();
       this.connected = false;
       this.lastStatus = {};
+      this.lastAmsTime = 0;
     }
   }
 
@@ -163,6 +194,10 @@ export class BambuMQTTClient {
   private isH2D(): boolean {
     const model = (this.config.model || "").toUpperCase().trim();
     return ["H2D", "H2D PRO", "H2DPRO", "H2C", "H2S"].includes(model);
+  }
+
+  sd3mfDirectory(path?: string): string {
+    return (path || (this.isH2D() ? "/" : "/cache/")).replace(/\/$/, "");
   }
 
   private async sendCommand(
@@ -278,15 +313,56 @@ export class BambuMQTTClient {
 
   // === Status ===
 
+  /** Set when the printer's MQTT port was unreachable at connect: reports then come through the cloud agent. */
+  viaCloud = false;
+
   async requestStatus(): Promise<PrinterStatus> {
+    if (this.viaCloud) {
+      const cloud = await this.requestCloudStatus();
+      if (!cloud) throw new Error("The printer is not reachable on the LAN and no full status report came through Bambu Cloud.");
+      return cloud;
+    }
     await this.sendCommand("pushing.pushall", {}, false);
     await new Promise((r) => setTimeout(r, 2000));
     return this.getCachedStatus();
   }
 
+  /** Overridable in tests. */
+  statusAgent: () => { call(cmd: string, args: Record<string, unknown>, timeoutMs?: number): Promise<any> } | undefined =
+    getCloudAgent;
+
+  /**
+   * A full report (with sdcard, which print routing needs) through the cloud agent, or null. Sets no access
+   * code: status doesn't need one, and changing it restarts the agent shared with other printers.
+   */
+  async requestCloudStatus(): Promise<PrinterStatus | null> {
+    const agent = this.statusAgent();
+    if (!agent || !this.config.deviceId) return null;
+    const r = await agent.call("status", { dev: this.config.deviceId }, 30000).catch(() => null);
+    const status = r?.ok ? r.message?.print : undefined;
+    if (!status || typeof status !== "object" || typeof status.gcode_state !== "string" || !("sdcard" in status)) return null;
+    this.mergeReport(status);
+    return this.getCachedStatus();
+  }
+
+  private mergeReport(status: any): void {
+    this.lastStatus = { ...this.lastStatus, ...status };
+    this.lastStatusTime = Date.now();
+    if (status.ams !== undefined) this.lastAmsTime = Array.isArray(status.ams?.ams) ? this.lastStatusTime : 0;
+  }
+
+  /** Never certify homing from fields merged across separate MQTT messages. */
+  async requestInspectionStatus(): Promise<PrinterStatus | null> {
+    const started = Date.now();
+    await this.requestStatus();
+    const status = this.inspectionStatus;
+    return this.connected && status?._cached_at && Date.parse(status._cached_at) > started ? status : null;
+  }
+
   getCachedStatus(): PrinterStatus {
     return {
       ...this.lastStatus,
+      _ams_age_seconds: this.lastAmsTime ? (Date.now() - this.lastAmsTime) / 1000 : null,
       _cached_at: this.lastStatusTime
         ? new Date(this.lastStatusTime).toISOString()
         : null,
@@ -360,23 +436,34 @@ export class BambuMQTTClient {
   private async controlAndConfirm(command: string, ok: (state: string) => boolean, label: string): Promise<any> {
     // An alert that was already there does not say anything about this command.
     const alertsBefore = new Set(this.verificationAlerts());
-    const sent = await this.sendControlCommand(command);
-    const deadline = Date.now() + 25000;
-    let state = (this.getCachedStatus() as any)?.gcode_state;
-    for (let tick = 1; Date.now() < deadline; tick++) {
-      await new Promise((r) => setTimeout(r, 1000));
-      try {
-        // the printer reports its state on its own every second or so; ask explicitly now and then
-        const st: any = tick % 3 === 0 ? await this.requestStatus() : this.getCachedStatus();
-        state = st?.gcode_state ?? state;
-        if (state && ok(state)) return { ...sent, confirmed: true, gcode_state: state };
-        if (this.verificationAlerts().some((alert) => !alertsBefore.has(alert))) {
-          throw new Error(`The printer refused '${label}' (MQTT command verification failed, HMS 0500_0500_0001_0007). ` +
-            (getSigningMaterial() ? "Check that Bambu Studio is up to date, then run `npm run setup:signing -- --force`." : "Use the printer screen or Bambu Handy for this one."));
+    let latest: any = this.getCachedStatus();
+    const startedPreparing = isPreparing(latest);
+    let state = latest?.gcode_state;
+    // A command sent while the job is still preparing (homing/heating) can be
+    // accepted before the job is far enough along to act on it, so it looks
+    // unconfirmed even though sending it again a little later works. Give that
+    // case one retry (and so a longer total wait) before reporting failure.
+    for (let attempt = 0; ; attempt++) {
+      const sent = await this.sendControlCommand(command);
+      const deadline = Date.now() + 25000;
+      for (let tick = 1; Date.now() < deadline; tick++) {
+        await new Promise((r) => setTimeout(r, 1000));
+        try {
+          // the printer reports its state on its own every second or so; ask explicitly now and then
+          const st: any = tick % 3 === 0 ? await this.requestStatus() : this.getCachedStatus();
+          if (st?.gcode_state) { latest = st; state = st.gcode_state; }
+          if (state && ok(state)) {
+            return { ...sent, confirmed: true, gcode_state: state, ...(attempt ? { retried: true } : {}) };
+          }
+          if (this.verificationAlerts().some((alert) => !alertsBefore.has(alert))) {
+            throw new Error(`The printer refused '${label}' (MQTT command verification failed, HMS 0500_0500_0001_0007). ` +
+              (getSigningMaterial() ? "Check that Bambu Studio is up to date, then run `npm run setup:signing -- --force`." : "Use the printer screen or Bambu Handy for this one."));
+          }
+        } catch (e: any) {
+          if (String(e?.message || "").startsWith("The printer refused")) throw e;
         }
-      } catch (e: any) {
-        if (String(e?.message || "").startsWith("The printer refused")) throw e;
       }
+      if (attempt > 0 || !(startedPreparing || isPreparing(latest))) break;
     }
     throw new Error(`'${label}' was sent but the printer did not confirm it (state still ${state ?? "unknown"}). ` +
       "Check the printer screen or Bambu Handy.");
@@ -392,6 +479,22 @@ export class BambuMQTTClient {
 
   async resumePrint(): Promise<any> {
     return this.controlAndConfirm("print.resume", (s) => s === "RUNNING", "resume");
+  }
+
+  /**
+   * Studio's "Auto homing" on printers that advertise MQTT homing (fun bit 32): one signed
+   * print.back_to_center. Returns the printer's reply; the caller must confirm the axes from a
+   * status report the printer sends afterwards.
+   */
+  async homeAxes(): Promise<any> {
+    return this.sendControlCommand("print.back_to_center");
+  }
+
+  /** Whether this printer advertises Studio's MQTT homing command (fun bit 32). */
+  supportsMqttHoming(status: any = this.getCachedStatus()): boolean {
+    const fun = status?.fun;
+    if (typeof fun !== "string" || !/^[0-9A-Fa-f]{1,16}$/.test(fun)) return false;
+    return ((BigInt("0x" + fun) >> 32n) & 1n) === 1n;
   }
 
   async setPrintSpeed(speed: number): Promise<any> {
@@ -463,17 +566,16 @@ export class BambuMQTTClient {
   }): Promise<any> {
     const plate = options.plate || 1;
     const useAms = options.use_ams !== false;
+    if (useAms && !options.ams_mapping?.length) {
+      throw new Error("Set ams_mapping before starting an SD 3MF print with AMS enabled.");
+    }
     const amsMapping = options.ams_mapping || [0];
     const h2d = this.isH2D();
 
-    let url: string;
-    if (h2d) {
-      const dir = (options.path || "/").replace(/\/$/, "");
-      url = dir ? `ftp:///${dir}/${options.file}` : `ftp:///${options.file}`;
-    } else {
-      const dir = (options.path || "/cache/").replace(/\/$/, "");
-      url = `file:///sdcard${dir}/${options.file}`;
-    }
+    const dir = this.sd3mfDirectory(options.path);
+    const url = h2d
+      ? `ftp:///${dir ? `${dir}/` : ""}${options.file}`
+      : `file:///sdcard${dir}/${options.file}`;
 
     const params: Record<string, any> = {
       param: `Metadata/plate_${plate}.gcode`,
@@ -564,4 +666,19 @@ export class BambuMQTTClient {
       obj_list: objectIds,
     });
   }
+}
+
+/**
+ * Whether a TCP connection to the printer's MQTT port opens. MQTT errors can't tell "off this network" from
+ * "busy or refused": mqtt.js's 10 s connack timer starts before the socket, so an unroutable host also ends
+ * in "connack timeout".
+ */
+export function lanReachable(host: string, port = 8883, timeoutMs = 3000): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = net.connect({ host, port });
+    const done = (ok: boolean) => { socket.destroy(); resolve(ok); };
+    socket.setTimeout(timeoutMs, () => done(false));
+    socket.once("connect", () => done(true));
+    socket.once("error", () => done(false));
+  });
 }

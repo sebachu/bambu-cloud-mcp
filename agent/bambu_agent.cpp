@@ -1,6 +1,9 @@
 #include <set>
+#include <algorithm>
+#include <iterator>
+#include <memory>
 // bambu_agent: long-running bridge to Bambu Lab's own networking plugins, used by the Bambu MCP.
-// Loads libbambu_networking.so (cloud login, MQTT, print jobs, task history) the way Bambu Studio does
+// Loads libbambu_networking (cloud login, MQTT, print jobs, task history) the way Bambu Studio does
 // (BambuStudio v02.08.02.61: GUI_App::on_init_network, DeviceManager::publish_json, PrintJob::process).
 // The printer stays in normal cloud mode.
 //
@@ -9,14 +12,20 @@
 //   {"id":2,"cmd":"status","dev":"SERIAL"}                      -> latest merged push_status "print" JSON
 //   {"id":3,"cmd":"send","dev":"SERIAL","json":"{...}"}           -> raw printer command over cloud MQTT
 //   {"id":4,"cmd":"print","dev":..,"ip":..,"file":..,"slot":0,"plate":1,"name":"..","level":true,"timelapse":false}
+//       multi-colour: add "ams_mapping":"[-1,9,-1,-1,3]","ams_mapping2":"[{\"ams_id\":255,...}]" (JSON arrays as
+//       strings, one entry per project filament, as Bambu Studio sends them); they replace "slot".
+//       "emmc":true stores the job on internal eMMC (no SD card); "cloud":true skips the local FTP route.
 //   {"id":5,"cmd":"tasks","dev":"SERIAL","limit":10}               -> cloud print history JSON
 //   {"id":7,"cmd":"firmware","dev":"SERIAL"}
 //   {"id":8,"cmd":"auth"}                                         -> Studio's MakerWorld login payload
 // Access code comes from env BAMBU_ACCESS_CODE (never on the command line / stdout).
-#include <dlfcn.h>
+#include "dl_compat.h"
+#include "json_fields.h"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cctype>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -34,10 +43,21 @@
 using namespace BBL;
 using namespace std::chrono;
 
+#if defined(_WIN32)
+static constexpr auto networking_lib = "\\plugins\\bambu_networking.dll";
+static constexpr auto source_lib = "\\plugins\\BambuSource.dll";
+#elif defined(__APPLE__)
+static constexpr auto networking_lib = "/plugins/libbambu_networking.dylib";
+static constexpr auto source_lib = "/plugins/libBambuSource.dylib";
+#else
+static constexpr auto networking_lib = "/plugins/libbambu_networking.so";
+static constexpr auto source_lib = "/plugins/libBambuSource.so";
+#endif
+
 static void *net;
 template <class T> T sym(void *l, const char *n) {
     void *p = dlsym(l, n);
-    if (!p) { printf("{\"ok\":false,\"error\":\"missing symbol %s\"}\n", n); fflush(stdout); _Exit(3); }
+    if (!p) { printf("{\"ok\":false,\"error\":\"missing symbol %s\"}\n", n); fflush(stdout); quit(3); }
     return reinterpret_cast<T>(p);
 }
 #define NET(T, n) sym<T>(net, "bambu_network_" n)
@@ -57,34 +77,6 @@ static std::string esc(const std::string &s) {
         else o += c;
     }
     return o;
-}
-// tiny JSON field readers (inputs are produced by our own MCP, flat objects only)
-static std::string jstr(const std::string &j, const std::string &k, const std::string &def = "") {
-    auto p = j.find("\"" + k + "\"");
-    if (p == std::string::npos) return def;
-    p = j.find(':', p);
-    while (p < j.size() && (j[p] == ':' || j[p] == ' ')) p++;
-    if (p >= j.size()) return def;
-    if (j[p] != '"') {  // number / bool
-        auto e = j.find_first_of(",}", p);
-        return j.substr(p, e - p);
-    }
-    std::string o;
-    for (p++; p < j.size() && j[p] != '"'; p++) {
-        if (j[p] == '\\' && p + 1 < j.size()) {
-            p++;
-            if (j[p] == 'n') o += '\n'; else if (j[p] == 't') o += '\t'; else o += j[p];
-        } else o += j[p];
-    }
-    return o;
-}
-static long jnum(const std::string &j, const std::string &k, long def) {
-    std::string v = jstr(j, k, "");
-    return v.empty() ? def : atol(v.c_str());
-}
-static bool jbool(const std::string &j, const std::string &k, bool def) {
-    std::string v = jstr(j, k, "");
-    return v.empty() ? def : v == "true";
 }
 
 static void *agent;
@@ -159,14 +151,227 @@ static void prime(const std::string &dev) {
     if (got) primed.insert(dev);
 }
 
-int main() {
+// ---------------------------------------------------------------- camera (no Bambu Studio app needed)
+// Mirrors bambu_networking + libBambuSource usage in BambuStudio's MediaPlayCtrl.cpp / gstbambusrc.c.
+struct BambuSample { int itrack; int size; int flags; unsigned char const *buffer; unsigned long long decode_time; };
+struct BambuStreamInfo {
+    int type; int sub_type; union { struct { int width, height, frame_rate; } video; struct { int a, b, c; } audio; } format;
+    int format_type; int format_size; int max_frame_size; unsigned char const *format_buffer;
+};
+enum { BAMBU_OK = 0, BAMBU_END = 1, BAMBU_WOULD_BLOCK = 2 };
+enum { FMT_AVC_PACKET = 0, FMT_AVC_BYTESTREAM = 1, FMT_JPEG = 2 };
+
+static std::string firmware_of(const std::string &dev) {
+    ensure_subscribed(dev);
+    { std::lock_guard<std::mutex> g(mu); last_info[dev].clear(); }
+    send_cloud(dev, "{\"info\":{\"sequence_id\":\"2\",\"command\":\"get_version\"}}");
+    std::unique_lock<std::mutex> lk(mu);
+    cv.wait_for(lk, seconds(8), [&] { return !last_info[dev].empty(); });
+    std::string m = last_info[dev];
+    lk.unlock();
+    auto p = m.find("\"ota\"");
+    if (p == std::string::npos) return "";
+    p = m.find("\"sw_ver\"", p);
+    if (p == std::string::npos) return "";
+    p = m.find('"', m.find(':', p) + 1);
+    auto e = m.find('"', p + 1);
+    return (p == std::string::npos || e == std::string::npos) ? "" : m.substr(p + 1, e - p - 1);
+}
+
+static std::string conf_value(const std::string &cfg, const std::string &key) {
+    std::ifstream f(fs_path(cfg + "/BambuStudio.conf"));
+    std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    auto app = s.find("\"app\"");  // Studio's own settings block, not a preset's "version"
+    return app == std::string::npos ? "" : jstr(s.substr(app), key);
+}
+
+// Report only a fixed label: LAN-style URLs put the access code in the path, not just the query.
+static std::string tunnel_label(const std::string &url) {
+    for (const char *t : {"tutk", "agora", "local", "rtsps", "rtsp"})
+        if (url.rfind(std::string("bambu:///") + t, 0) == 0) return t;
+    return url.empty() ? "empty" : "other";
+}
+
+static std::pair<bool, std::string> camera_frame(const std::string &cfg, const std::string &net_ver,
+                                                 const std::string &dev, const std::string &out) {
+    auto get_url = NET_OPT(int (*)(void *, std::string, std::function<void(std::string)>), "get_camera_url");
+    if (!get_url) return {false, "\"error\":\"plugin has no get_camera_url\""};
+    prime(dev);  // Studio has the machine selected, subscribed and its device cert installed before playing
+    std::string dev_ver = firmware_of(dev);
+    if (dev_ver.empty()) return {false, "\"error\":\"no firmware version from printer\""};
+
+    // Studio: dev_id + "|" + dev_ver + "|" + protocols[remote_proto]; X1/P/H/A series list tutk remote liveview
+    // shared state: the plugin may call back after we have given up waiting
+    struct UrlReply { std::string url; bool done = false; };
+    auto st = std::make_shared<UrlReply>();
+    const char *proto = getenv("BAMBU_CAMERA_PROTO") ? getenv("BAMBU_CAMERA_PROTO") : "\"tutk\"";
+    int rc = get_url(agent, dev + "|" + dev_ver + "|" + proto, [st](std::string u) {
+        std::lock_guard<std::mutex> g(mu); st->url = std::move(u); st->done = true; cv.notify_all(); });
+    std::string url; bool done;
+    {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait_for(lk, seconds(15), [&] { return st->done; });
+        url = st->url; done = st->done;
+    }
+    if (rc != 0 || url.rfind("bambu:///", 0) != 0) {
+        std::string kind = tunnel_label(url);
+        return {false, "\"error\":\"no camera url\",\"rc\":" + std::to_string(rc) + ",\"answered\":" + (done ? "true" : "false") +
+                       ",\"got\":\"" + esc(kind) + "\",\"dev_ver\":\"" + esc(dev_ver) + "\""};
+    }
+    url += "&device=" + dev + "&net_ver=" + net_ver + "&dev_ver=" + dev_ver +
+           "&cli_id=" + conf_value(cfg, "slicer_uuid") + "&cli_ver=" + conf_value(cfg, "version");
+    std::string tunnel = tunnel_label(url);
+
+    static void *src = dlopen((cfg + source_lib).c_str(), RTLD_LAZY | RTLD_LOCAL);
+    if (!src) return {false, "\"error\":\"dlopen libBambuSource: " + esc(dlerror()) + "\""};
+    auto Init = sym_opt<int (*)()>(src, "Bambu_Init");
+    auto Create = sym_opt<int (*)(void **, char const *)>(src, "Bambu_Create");
+    auto Open = sym_opt<int (*)(void *)>(src, "Bambu_Open");
+    auto Start = sym_opt<int (*)(void *, bool)>(src, "Bambu_StartStream");
+    auto Count = sym_opt<int (*)(void *)>(src, "Bambu_GetStreamCount");
+    auto Info = sym_opt<int (*)(void *, int, BambuStreamInfo *)>(src, "Bambu_GetStreamInfo");
+    auto Read = sym_opt<int (*)(void *, BambuSample *)>(src, "Bambu_ReadSample");
+    auto Close = sym_opt<void (*)(void *)>(src, "Bambu_Close");
+    auto Destroy = sym_opt<void (*)(void *)>(src, "Bambu_Destroy");
+    auto LastErr = sym_opt<char const *(*)()>(src, "Bambu_GetLastErrorMsg");
+    if (!Create || !Open || !Start || !Read || !Close || !Destroy) return {false, "\"error\":\"libBambuSource missing functions\""};
+    static bool inited = false;
+    if (Init && !inited) { Init(); inited = true; }
+
+    void *t = nullptr;
+    auto fail = [&](const std::string &stage, int r) {
+        std::string m = LastErr ? (LastErr() ? LastErr() : "") : "";
+        if (t) { Close(t); Destroy(t); }
+        return std::make_pair(false, "\"error\":\"" + stage + " failed\",\"rc\":" + std::to_string(r) +
+                                     ",\"tunnel\":\"" + esc(tunnel) + "\",\"detail\":\"" + esc(m.substr(0, 200)) + "\"");
+    };
+    if ((rc = Create(&t, url.c_str())) != BAMBU_OK) return fail("create", rc);
+    auto deadline = steady_clock::now() + seconds(20);
+    while ((rc = Open(t)) == BAMBU_WOULD_BLOCK && steady_clock::now() < deadline) std::this_thread::sleep_for(milliseconds(100));
+    if (rc != BAMBU_OK) return fail("open", rc);
+    while ((rc = Start(t, true)) == BAMBU_WOULD_BLOCK && steady_clock::now() < deadline) std::this_thread::sleep_for(milliseconds(100));
+    if (rc != BAMBU_OK) return fail("start", rc);
+
+    int fmt = FMT_AVC_BYTESTREAM, vtrack = 0, w = 0, hgt = 0;
+    std::string header;  // SPS/PPS for length-prefixed AVC
+    if (Count && Info) {
+        for (int i = 0, n = Count(t); i < n; i++) {
+            BambuStreamInfo si{};
+            if (Info(t, i, &si) == BAMBU_OK && si.type == 0) {
+                vtrack = i; fmt = si.format_type; w = si.format.video.width; hgt = si.format.video.height;
+                if (fmt == FMT_AVC_PACKET && si.format_buffer && si.format_size > 8) {
+                    // avcC -> Annex B SPS/PPS
+                    const unsigned char *b = si.format_buffer; int pos = 5, nsps = b[pos++] & 0x1f;
+                    for (int k = 0; k < nsps && pos + 2 <= si.format_size; k++) {
+                        int len = (b[pos] << 8) | b[pos + 1]; pos += 2;
+                        if (len <= 0 || pos + len > si.format_size) { header.clear(); break; }
+                        header.append("\0\0\0\1", 4); header.append((const char *)b + pos, len); pos += len;
+                    }
+                    int npps = pos < si.format_size ? b[pos++] : 0;
+                    for (int k = 0; k < npps && pos + 2 <= si.format_size; k++) {
+                        int len = (b[pos] << 8) | b[pos + 1]; pos += 2;
+                        if (len <= 0 || pos + len > si.format_size) { header.clear(); break; }
+                        header.append("\0\0\0\1", 4); header.append((const char *)b + pos, len); pos += len;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    // a keyframe; for H.264 also keep a few following frames so the decoder has a complete picture
+    std::string data = header; int frames = 0; bool have_key = false;
+    while (steady_clock::now() < deadline) {
+        BambuSample s{};
+        rc = Read(t, &s);
+        if (rc == BAMBU_WOULD_BLOCK) { std::this_thread::sleep_for(milliseconds(20)); continue; }
+        if (rc != BAMBU_OK) break;
+        if (s.itrack != vtrack || !s.buffer || s.size <= 0) continue;
+        if (!have_key && !(s.flags & 1) && fmt != FMT_JPEG) continue;
+        have_key = true;
+        if (fmt == FMT_AVC_PACKET) {
+            for (int p = 0; p + 4 <= s.size;) {
+                uint32_t ulen = ((uint32_t)s.buffer[p] << 24) | ((uint32_t)s.buffer[p + 1] << 16) | ((uint32_t)s.buffer[p + 2] << 8) | s.buffer[p + 3];
+                p += 4; if (ulen == 0 || ulen > (uint32_t)(s.size - p)) break;
+                int len = (int)ulen;
+                data.append("\0\0\0\1", 4); data.append((const char *)s.buffer + p, len); p += len;
+            }
+        } else data.append((const char *)s.buffer, s.size);
+        if (fmt == FMT_JPEG || ++frames >= 3) break;
+    }
+    Close(t); Destroy(t); t = nullptr;
+    if (!have_key || data.empty()) return {false, "\"error\":\"no keyframe\",\"rc\":" + std::to_string(rc) + ",\"tunnel\":\"" + esc(tunnel) + "\""};
+    std::ofstream f(fs_path(out), std::ios::binary | std::ios::trunc);
+    f.write(data.data(), data.size());
+    if (!f) return {false, "\"error\":\"write failed\""};
+    return {true, "\"format\":\"" + std::string(fmt == FMT_JPEG ? "jpeg" : "h264") + "\",\"bytes\":" + std::to_string(data.size()) +
+                  ",\"width\":" + std::to_string(w) + ",\"height\":" + std::to_string(hgt) + ",\"tunnel\":\"" + esc(tunnel) + "\""};
+}
+
+int main(int argc, char **argv) {
+    const bool check_plugin = argc == 2 && std::string(argv[1]) == "--check-plugin";
+    if (argc != 1 && !check_plugin) {
+        fprintf(stderr, "Usage: bambu_agent [--check-plugin]\n");
+        return 2;
+    }
+#ifdef _WIN32
+    const char *opt_in = getenv("BAMBU_WIN_AGENT");
+    if (!check_plugin && (!opt_in || std::strcmp(opt_in, "1") != 0)) {
+        fprintf(stderr, "Windows agent disabled. Set BAMBU_WIN_AGENT=1 to opt in.\n");
+        return 2;
+    }
+    // never HOME: BAMBU_CFG, else Studio's %APPDATA%\BambuStudio (read as UTF-16, kept as UTF-8 like Studio)
+    std::string cfg, res, appdata;
+    if (!env_u8("BAMBU_CFG", cfg)) {
+        if (!env_u8("APPDATA", appdata)) {
+            printf("{\"ok\":false,\"error\":\"set BAMBU_CFG or APPDATA to the Bambu Studio config folder\"}\n");
+            return 2;
+        }
+        cfg = appdata + "\\BambuStudio";
+    }
+    env_u8("BAMBU_RES", res);  // required below, after --check-plugin
+#else
     const char *home = getenv("HOME");
+    if (!home && !getenv("BAMBU_CFG")) return 2;
+#ifdef __APPLE__
+    const char *opt_in = getenv("BAMBU_MAC_AGENT");
+    if (!check_plugin && (!opt_in || std::strcmp(opt_in, "1") != 0)) {
+        fprintf(stderr, "Mac agent disabled. See README for experimental Mac support.\n");
+        return 2;
+    }
+    std::string cfg = getenv("BAMBU_CFG") ? getenv("BAMBU_CFG") : std::string(home) + "/Library/Application Support/BambuStudio";
+    std::string res = getenv("BAMBU_RES") ? getenv("BAMBU_RES") : "/Applications/BambuStudio.app/Contents/Resources";
+#else
     std::string cfg = getenv("BAMBU_CFG") ? getenv("BAMBU_CFG") : std::string(home) + "/.var/app/com.bambulab.BambuStudio/config/BambuStudio";
     std::string res = getenv("BAMBU_RES") ? getenv("BAMBU_RES") : "/app/share/BambuStudio";
-    net = dlopen((cfg + "/plugins/libbambu_networking.so").c_str(), RTLD_LAZY | RTLD_GLOBAL);
+#endif
+#endif
+    net = dlopen((cfg + networking_lib).c_str(), RTLD_LAZY | RTLD_GLOBAL);
     if (!net) { printf("{\"ok\":false,\"error\":\"dlopen networking: %s\"}\n", esc(dlerror()).c_str()); return 2; }
     std::string version = NET(std::string (*)(), "get_version")();
 
+    // Offline installation check. Return before creating an agent or starting discovery.
+    if (check_plugin) {
+#ifdef _WIN32
+        // the camera's DLL chain (BambuSource -> live555, agora) under the restricted DLL search
+        void *src = dlopen((cfg + source_lib).c_str(), RTLD_LAZY | RTLD_LOCAL);
+        printf("{\"ok\":true,\"plugin\":\"%s\",\"source\":%s}\n", esc(version).c_str(),
+               src ? "true" : ("\"" + esc(dlerror()) + "\"").c_str());
+        quit(fflush(stdout) == 0 ? 0 : 1);  // BambuSource's dependencies may run threads: no DLL teardown
+#else
+        printf("{\"ok\":true,\"plugin\":\"%s\"}\n", esc(version).c_str());
+#endif
+        return 0;
+    }
+
+#ifdef _WIN32
+    if (res.empty()) {
+        printf("{\"ok\":false,\"error\":\"BAMBU_RES must name Bambu Studio's resources folder\"}\n");
+        return 2;
+    }
+    const char *os_type = "windows";
+#else
+    const char *os_type = "linux";  // macOS too, for now
+#endif
     agent = NET(void *(*)(std::string), "create_agent")(cfg + "/log");
     NET(int (*)(void *, std::string), "set_config_dir")(agent, cfg);
     NET(int (*)(void *), "init_log")(agent);
@@ -174,7 +379,7 @@ int main() {
     std::string uuid = getenv("BAMBU_SLICER_UUID") ? getenv("BAMBU_SLICER_UUID") : "";
     NET(int (*)(void *, std::map<std::string, std::string>), "set_extra_http_header")(agent, {
         {"X-BBL-Client-Type", "slicer"}, {"X-BBL-Client-Name", "BambuStudio"},
-        {"X-BBL-Client-Version", "02.08.02.61"}, {"X-BBL-OS-Type", "linux"},
+        {"X-BBL-Client-Version", "02.08.02.61"}, {"X-BBL-OS-Type", os_type},
         {"X-BBL-Device-ID", uuid}, {"X-BBL-Language", "en"}});
     std::atomic<int> server{-1};
     NET(int (*)(void *, OnServerConnectedFn), "set_on_server_connected_fn")(agent, [&](int rc, int) { server = rc; });
@@ -276,7 +481,8 @@ int main() {
             { std::lock_guard<std::mutex> g(mu); before = msg_count[dev]; last_print[dev].clear(); }
             int rc = send_cloud(dev, "{\"pushing\":{\"sequence_id\":\"1\",\"command\":\"pushall\",\"version\":1,\"push_target\":1}}");
             std::unique_lock<std::mutex> lk(mu);
-            cv.wait_for(lk, seconds(12), [&] { return !last_print[dev].empty() && msg_count[dev] > before; });
+            // wait for the full pushall reply: periodic deltas during a print arrive first and lack "sdcard"
+            cv.wait_for(lk, seconds(12), [&] { return msg_count[dev] > before && last_print[dev].find("\"sdcard\"") != std::string::npos; });
             std::string m = last_print[dev];
             lk.unlock();
             if (m.empty()) reply(id, false, "\"error\":\"no status from printer over cloud\",\"send_rc\":" + std::to_string(rc));
@@ -288,7 +494,7 @@ int main() {
             { std::lock_guard<std::mutex> g(mu); before = msg_count[dev]; }
             int rc = send_cloud(dev, js);
             // collect the printer's reply (same command name) for a few seconds
-            std::string want = jstr(js, "command");
+            std::string want = jstr(jinner(js), "command");  // inside {"print":{..}}
             std::string got;
             std::unique_lock<std::mutex> lk(mu);
             cv.wait_for(lk, seconds(6), [&] {
@@ -314,6 +520,13 @@ int main() {
             int rc = NET(int (*)(void *, TaskQueryParams, std::string *), "get_user_tasks")(agent, q, &body);
             reply(id, rc == 0, "\"rc\":" + std::to_string(rc) + ",\"body\":\"" + esc(body) + "\"");
         } else if (cmd == "print") {
+            // multi-colour mapping, built and validated by the MCP; only check that both are arrays
+            std::string map1 = jstr(line, "ams_mapping"), map2 = jstr(line, "ams_mapping2");
+            auto is_array = [](const std::string &v) { return v.size() >= 2 && v.front() == '[' && v.back() == ']'; };
+            if ((!map1.empty() || !map2.empty()) && !(is_array(map1) && is_array(map2))) {
+                reply(id, false, "\"error\":\"ams_mapping and ams_mapping2 must both be JSON arrays\"");
+                continue;
+            }
             // as Bambu Studio does when a printer connects: fetch the device certificate so the plugin can
             // parse the printer's file-encryption flag (otherwise start_print returns -3140, ENC_FLAG_NOT_READY)
             prime(dev);
@@ -327,14 +540,22 @@ int main() {
             p.task_name = name; p.project_name = name;
             p.filename = file; p.config_filename = file; p.plate_index = (int)jnum(line, "plate", 1);
             p.preset_name = name + "_plate_" + std::to_string(p.plate_index);
-            p.ams_mapping = "[" + std::to_string(slot) + "]";
-            p.ams_mapping2 = "[{\"ams_id\":" + std::to_string(slot / 4) + ",\"slot_id\":" + std::to_string(slot % 4) + "}]";
+            if (!map1.empty()) {
+                p.ams_mapping = map1; p.ams_mapping2 = map2;
+            } else {
+                p.ams_mapping = "[" + std::to_string(slot) + "]";
+                p.ams_mapping2 = "[{\"ams_id\":" + std::to_string(slot / 4) + ",\"slot_id\":" + std::to_string(slot % 4) + "}]";
+            }
+            // nozzle_mapping / nozzles_info stay empty: Studio fills them on dual-extruder printers (H2D/H2C),
+            // but which values the printer needs from the client is not known yet (see README).
             p.connection_type = "cloud"; p.print_type = "from_normal"; p.task_use_ams = true;
             p.task_bed_type = jstr(line, "bed", "textured_plate");
             p.task_bed_leveling = jbool(line, "level", true); p.task_flow_cali = false; p.task_vibration_cali = false;
             p.task_layer_inspect = true; p.task_record_timelapse = jbool(line, "timelapse", false);
             p.task_timelapse_use_internal = false; p.extruder_cali_manual_mode = -1;
-            p.task_ext_change_assist = false; p.try_emmc_print = false;
+            p.task_ext_change_assist = false;
+            // printers without an SD card (X2D) store the job on internal eMMC; the MCP decides from the printer report
+            p.try_emmc_print = jbool(line, "emmc", false);
             std::string log;
             int last_st = -999;
             auto upd = [&](int st, int code, std::string msg) {
@@ -346,7 +567,8 @@ int main() {
             typedef int (*StartFn)(void *, PrintParams, OnUpdateStatusFn, WasCancelledFn, OnWaitFn);
             int r = -1;
             std::string route, tried;
-            bool lan = !p.password.empty() && !p.dev_ip.empty();
+            // "cloud": skip the local route, e.g. without an SD card, where its FTP upload has nowhere to go (-2130)
+            bool lan = !p.password.empty() && !p.dev_ip.empty() && !jbool(line, "cloud", false);
             if (lan) {
                 route = "local_with_record"; log += "[local_with_record] ";
                 // -3140 (ENC_FLAG_NOT_READY) means the plugin is still fetching printer details after
@@ -365,6 +587,25 @@ int main() {
             }
             reply(id, r == 0, "\"result\":" + std::to_string(r) + ",\"route\":\"" + route + "\",\"tried\":\"" + tried +
                                   "\",\"log\":\"" + esc(log.size() > 3000 ? log.substr(0, 1500) + " ... " + log.substr(log.size() - 1500) : log) + "\"");
+        } else if (cmd == "camera_frame") {
+            // Live camera without Bambu Studio: ask the networking plugin for the stream URL the way
+            // Studio's MediaPlayCtrl does, then read one keyframe through Bambu's own libBambuSource.
+            // The URL carries session credentials, so it is never printed or returned.
+            std::string out = jstr(line, "out");
+#ifdef _WIN32
+            // drive (C:\ or C:/) or UNC (\\server\share)
+            const bool absolute = out.size() >= 3 && ((std::isalpha((unsigned char)out[0]) && out[1] == ':' &&
+                                  (out[2] == '\\' || out[2] == '/')) || (out[0] == '\\' && out[1] == '\\'));
+#else
+            const bool absolute = !out.empty() && out[0] == '/';
+#endif
+            if (dev.empty() || !absolute) { reply(id, false, "\"error\":\"dev and absolute out path required\""); continue; }
+            auto r = camera_frame(cfg, version, dev, out);
+            reply(id, r.first, r.second);
+        } else if (cmd == "user_id") {
+            // Studio adds the signed-in account id to gcode_line (MachineObject::publish_gcode)
+            std::string uid = NET(std::string (*)(void *), "get_user_id")(agent);
+            reply(id, !uid.empty(), "\"user_id\":\"" + esc(uid) + "\"");
         } else if (cmd == "auth") {
             // the login payload Bambu Studio injects into its MakerWorld web view (contains the user token);
             // returned only to the local MCP process so it can call MakerWorld's API as the signed-in user
@@ -375,5 +616,5 @@ int main() {
         }
     }
     fflush(stdout);
-    _Exit(0);
+    quit(0);
 }

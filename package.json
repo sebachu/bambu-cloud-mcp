@@ -1,6 +1,12 @@
 {
   "name": "bambu-cloud-mcp",
   "version": "1.0.0",
+  "mcpName": "io.github.abdel-darwish-27/bambu-cloud-mcp",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/abdel-darwish-27/bambu-cloud-mcp.git"
+  },
+  "homepage": "https://github.com/abdel-darwish-27/bambu-cloud-mcp#readme",
   "description": "MCP server for Bambu Lab printers that keeps cloud mode: Bambu Studio's own networking plugin for control and printing, slicing, plate previews, camera, print history and MakerWorld",
   "type": "module",
   "main": "dist/index.js",
@@ -9,10 +15,12 @@
   },
   "scripts": {
     "build": "tsc",
-    "test": "npm run build && node --test tests/*.test.mjs && python3 -m unittest discover -s tests",
+    "test": "npm run build && node tests/run.mjs",
     "start": "node dist/index.js",
+    "preview": "node scripts/watch-preview.mjs",
     "dev": "tsc --watch",
     "build:agent": "make -C agent",
+    "build:agent:win": "node scripts/build-agent-windows.mjs",
     "login": "node scripts/makerworld-login.mjs",
     "setup:signing": "python3 signing/setup.py"
   },
