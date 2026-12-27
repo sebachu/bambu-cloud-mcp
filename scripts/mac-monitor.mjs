@@ -240,7 +240,7 @@ function monitor(opts) {
     if (staleTimer) { clearTimeout(staleTimer); staleTimer = null }
     if (throttleTimer) { clearTimeout(throttleTimer); throttleTimer = null }
     pending = null
-    if (client) { const c = client; client = null; c.removeAllListeners(); c.end(true) }
+    if (client) { const c = client; client = null; c.removeAllListeners(); c.on('error', () => {}); c.end(true) }
   }
   function finish(message, code = 0) {
     if (finished) return
