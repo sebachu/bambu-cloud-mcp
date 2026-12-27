@@ -17,7 +17,7 @@ test('Mac tool list is limited; outage returns no stale image and the next reque
   const [client,transport]=InMemoryTransport.createLinkedPair();
   await server.connect(transport); await c.connect(client);
   try {
-    assert.deepEqual((await c.listTools()).tools.map(x=>x.name).sort(),['camera_snapshot','check_bambu_connect','get_status','inspect_mac_plugin','open_in_bambu_connect','preview_plate','slice_for_print']);
+    assert.deepEqual((await c.listTools()).tools.map(x=>x.name).sort(),['camera_snapshot','check_bambu_connect','get_status','inspect_mac_plugin','open_in_bambu_connect','preflight_print','preview_plate','print_file','slice_for_print']);
     const probe=await c.callTool({name:'inspect_mac_plugin',arguments:{}});
     assert.equal(JSON.parse(probe.content[0].text).isolated_load,"passed");
     assert.equal(JSON.parse(probe.content[0].text).plugin_version,"02.09.02.50");
@@ -37,4 +37,20 @@ test('a status report must postdate the query and contain a printer state',()=>{
   assert.equal(recentStatus({gcode_state:'IDLE',_cached_at:'2026-12-19T00:00:50Z'},at),false);
   assert.equal(recentStatus({_cached_at:'2026-12-19T00:01:04Z'},at),false);
   assert.equal(recentStatus({gcode_state:'IDLE',_cached_at:'2026-12-19T00:01:04Z'},at),true);
+});
+
+test('print tools ensure the shared printer connection before running', async () => {
+  const server=new McpServer({name:'test',version:'1'});
+  let ensures=0;
+  registerMacTools(server,async () => null,async () => null,undefined,
+    async () => ({present:true,signature_valid:true,isolated_load:'passed',plugin_version:'02.09.02.50',scope:'offline'}),
+    undefined,async () => { ensures++; });
+  const c=new Client({name:'test',version:'1'});
+  const [client,transport]=InMemoryTransport.createLinkedPair();
+  await server.connect(transport); await c.connect(client);
+  try {
+    const r=await c.callTool({name:'preflight_print',arguments:{file:'/definitely/missing.3mf'}});
+    assert.equal(ensures,1);
+    assert.equal(r.isError,true);
+  } finally { await c.close(); await server.close(); }
 });

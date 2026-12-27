@@ -19,8 +19,12 @@
 //   {"id":8,"cmd":"auth"}                                         -> Studio's MakerWorld login payload
 // Access code comes from env BAMBU_ACCESS_CODE (never on the command line / stdout).
 #include <dlfcn.h>
+#include <arpa/inet.h>
 #include <atomic>
 #include <chrono>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -365,7 +369,12 @@ int main(int argc, char **argv) {
     std::string uuid = getenv("BAMBU_SLICER_UUID") ? getenv("BAMBU_SLICER_UUID") : "";
     NET(int (*)(void *, std::map<std::string, std::string>), "set_extra_http_header")(agent, {
         {"X-BBL-Client-Type", "slicer"}, {"X-BBL-Client-Name", "BambuStudio"},
-        {"X-BBL-Client-Version", "02.08.02.61"}, {"X-BBL-OS-Type", "linux"},
+        {"X-BBL-Client-Version", getenv("BAMBU_CLIENT_VERSION") ? getenv("BAMBU_CLIENT_VERSION") : "02.09.02.65"},
+#ifdef __APPLE__
+        {"X-BBL-OS-Type", "macos"},
+#else
+        {"X-BBL-OS-Type", "linux"},
+#endif
         {"X-BBL-Device-ID", uuid}, {"X-BBL-Language", "en"}});
     std::atomic<int> server{-1};
     NET(int (*)(void *, OnServerConnectedFn), "set_on_server_connected_fn")(agent, [&](int rc, int) { server = rc; });
@@ -551,7 +560,25 @@ int main(int argc, char **argv) {
             int r = -1;
             std::string route, tried;
             bool lan = !p.password.empty() && !p.dev_ip.empty();
+            // A direct LAN print needs the printer's local MQTT port. When that port is not
+            // reachable (printer on another network or VPN-only), use Bambu Cloud instead.
+            bool lan_reachable = false;
             if (lan) {
+                int fd = socket(AF_INET, SOCK_STREAM, 0);
+                if (fd >= 0) {
+                    struct timeval tv; tv.tv_sec = 3; tv.tv_usec = 0;
+                    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+                    struct sockaddr_in sa; memset(&sa, 0, sizeof(sa));
+                    sa.sin_family = AF_INET; sa.sin_port = htons(8883);
+                    if (inet_pton(AF_INET, p.dev_ip.c_str(), &sa.sin_addr) == 1 &&
+                        connect(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0) lan_reachable = true;
+                    close(fd);
+                }
+            }
+            const char *forced_route = getenv("BAMBU_MAC_PRINT_ROUTE");
+            if (forced_route && std::string(forced_route) == "cloud") lan_reachable = false;
+            if (forced_route && std::string(forced_route) == "local" && lan) lan_reachable = true;
+            if (lan && lan_reachable) {
                 route = "local_with_record"; log += "[local_with_record] ";
                 // -3140 (ENC_FLAG_NOT_READY) means the plugin is still fetching printer details after
                 // connecting; Bambu Studio asks the user to retry, here we wait and retry for up to ~90 s
@@ -561,11 +588,12 @@ int main(int argc, char **argv) {
                     if (r != BAMBU_NETOWRK_ERR_PRINT_SP_ENC_FLAG_NOT_READY) break;
                     std::this_thread::sleep_for(seconds(15));
                 }
-            }
-            if (!lan && !jbool(line, "lan_only", false)) {
+            } else if (logged && !jbool(line, "lan_only", false)) {
                 route = "cloud"; log += "[cloud] ";
                 r = NET(StartFn, "start_print")(agent, p, upd, cancel, wait);
                 tried += "cloud=" + std::to_string(r) + " ";
+            } else if (!logged) {
+                log += "[not logged in and printer LAN port unreachable] ";
             }
             reply(id, r == 0, "\"result\":" + std::to_string(r) + ",\"route\":\"" + route + "\",\"tried\":\"" + tried +
                                   "\",\"log\":\"" + esc(log.size() > 3000 ? log.substr(0, 1500) + " ... " + log.substr(log.size() - 1500) : log) + "\"");

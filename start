@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+umask 077
+service="$HOME/Services/BambuMacMCP"
+release="$(cd "$(dirname "$0")" && pwd -P)"
+export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin
+export BAMBU_MAC_TARGET="$service/config/target.json"
+export BAMBU_PRESET_DIR="$service/config/presets"
+export BAMBU_STUDIO_DATA_DIR="$service/data"
+export BAMBU_WORK_DIR="$service/work"
+export BAMBU_MQTT_CA=/Applications/BambuStudio.app/Contents/Resources/cert/printer.cer
+export BAMBU_MAC_AGENT=1
+cd "$service/work"
+exec /opt/homebrew/bin/node "$release/dist/mac-workflow.js"

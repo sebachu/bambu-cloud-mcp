@@ -1,4 +1,4 @@
-// The Mac pilot deliberately exposes no configuration, motion, upload, or print controls.
+// The Mac service exposes read-only tools, slicing/preview and confirmation-gated print submission; no raw send, upload or motion controls.
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { readFileSync, existsSync } from "node:fs";
@@ -35,7 +35,8 @@ export async function inspectMacPlugin() {
   const parsed = pluginState.parse(JSON.parse(stdout)).mac_network_plugin;
   return { ...parsed, isolated_load: parsed.plugin_version ? "passed" : "unverified", scope:"Offline diagnostic. If returned, the version was read from the library. No network or printer contact." };
 }
-const localSlice = new Set(["slice_for_print","preview_plate"]);
+const allowedCloudTools = new Set(["slice_for_print","preview_plate","preflight_print","print_file"]);
+const needsConnection = new Set(["preflight_print","print_file"]);
 export function recentStatus(status: PrinterStatus, requestedAt: number): boolean {
   return typeof status.gcode_state === "string" && !!status._cached_at &&
     Date.parse(status._cached_at) >= requestedAt;
@@ -47,6 +48,8 @@ export function registerMacTools(
   snapshot: () => Promise<Buffer | null>,
   handoff = (file:string) => openX2dInConnect(file,process.env.BAMBU_WORK_DIR ?? ""),
   probe = inspectMacPlugin,
+  fleet = new FleetManager(),
+  ensureConnected: () => Promise<unknown> = async () => {},
 ) {
   server.tool("inspect_mac_plugin","Load the installed Mac networking plug-in in an isolated offline subprocess for compatibility diagnosis. Reads only the installed library version when available. No printer commands.",{},async () => {
     try {
@@ -92,12 +95,19 @@ export function registerMacTools(
   });
   const registrar = new Proxy(server, {get(target,key,receiver) {
     if (key === "tool" || key === "registerTool") return (name:string,...args:unknown[]) => {
-      if (!localSlice.has(name)) return;
+      if (!allowedCloudTools.has(name)) return;
+      const handler = args[args.length - 1];
+      if (needsConnection.has(name) && typeof handler === "function") {
+        args[args.length - 1] = async (...callArgs: unknown[]) => {
+          await ensureConnected().catch(() => undefined);
+          return (handler as (...a: unknown[]) => unknown)(...callArgs);
+        };
+      }
       return Reflect.apply(target[key],target,[name,...args]);
     };
     return Reflect.get(target,key,receiver);
   }});
-  registerCloudTools(registrar,new FleetManager());
+  registerCloudTools(registrar,fleet);
 }
 
 function readPrinter(): PrinterConfig {
@@ -123,6 +133,21 @@ async function main() {
     }
     return fleet.getPrinter(printer.id);
   }
+  // Print/preflight tools need the printer config even when the local MQTT link is down
+  // (for example when only Bambu Cloud is reachable); fall back to the Studio config then.
+  const resolveCloudPrinters = (target?: string) => {
+    try {
+      const live = fleet.resolvePrinters(target);
+      if (live.length) return live;
+    } catch { }
+    const cfg = (printer ??= readPrinter());
+    if (target && target !== cfg.id && target !== cfg.name) throw new Error(`Printer '${target}' not found.`);
+    return [{config:cfg,mqtt:{isConnected:() => false,requestStatus:async () => undefined}}];
+  };
+  const cloudFleet = {
+    resolvePrinters: resolveCloudPrinters,
+    getPrinter: (id: string) => resolveCloudPrinters(id)[0],
+  } as unknown as FleetManager;
   const server = new McpServer({name:"bambu-x2d-mac",version:"1.0.0"});
   registerMacTools(server,async () => {
     const conn = await connection();
@@ -130,7 +155,7 @@ async function main() {
     const at = Date.now();
     const report = await conn.mqtt.requestStatus();
     return conn.mqtt.isConnected() && recentStatus(report,at) ? report : null;
-  },async () => capturePreview(printer ??= readPrinter()));
+  },async () => capturePreview(printer ??= readPrinter()),undefined,undefined,cloudFleet,connection);
   await server.connect(new StdioServerTransport());
   process.stdin.once("end",()=>fleet.disconnectAll());
 }
