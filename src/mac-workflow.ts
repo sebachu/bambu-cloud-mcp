@@ -123,7 +123,7 @@ function readPrinter(): PrinterConfig {
 async function main() {
   if (!process.env.BAMBU_MQTT_CA || !existsSync(process.env.BAMBU_MQTT_CA)) throw new Error("A trusted printer CA is required.");
   const fleet = new FleetManager();
-  let joining: Promise<void> | undefined;
+  let joining: Promise<unknown> | undefined;
   let printer: PrinterConfig | undefined;
   async function connection() {
     printer ??= readPrinter();

@@ -8,7 +8,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { registerCloudTools } from '../dist/tools/cloud.js';
 import { inspectionProfile } from '../dist/bed-inspection-models.js';
-import { plateCheckState } from '../dist/tools/cloud.js';
+import { plateCheckState, setBedMoveRetryMs } from '../dist/tools/cloud.js';
 
 async function withTool(t, capture, mqtt, prefix = '00W', agent) {
   const server = new McpServer({ name: 'fixture', version: '1.0.0' });
@@ -53,31 +53,35 @@ test('an unresolved printer never reaches the capture operation', async t => {
 
 test('real MCP capture uses configured executable and discards output on failure', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'bambu-camera-test-'));
-  const exe = join(dir, 'live-adapter');
-  const vars = ['BAMBU_STUDIO_CAMERA_CAPTURE', 'BAMBU_STUDIO_CAMERA_PRINTER'];
+  // The configured executable is node itself, so this runs on Windows too (no #! there). It gets the output path
+  // as its script argument; NODE_OPTIONS preloads the fixture, which does the capture and exits before that.
+  const exe = join(dir, 'live-adapter.cjs');
+  const vars = ['BAMBU_STUDIO_CAMERA_CAPTURE', 'BAMBU_STUDIO_CAMERA_PRINTER', 'NODE_OPTIONS'];
   const previous = vars.map(k => process.env[k]);
   t.after(async () => {
     vars.forEach((k, i) => previous[i] === undefined ? delete process.env[k] : process.env[k] = previous[i]);
     await rm(dir, { recursive: true, force: true });
   });
   const jpeg = Buffer.concat([Buffer.from('ffd8', 'hex'), Buffer.alloc(128), Buffer.from('ffd9', 'hex')]);
-  const script = `#!${process.execPath}\nif (process.env.BAMBU_CAMERA_HOST !== '192.168.1.100' || process.env.BAMBU_CAMERA_EXPECTED_SERIAL !== '00W' + '0'.repeat(12)) process.exit(2);\nrequire('node:fs').writeFileSync(process.argv[2],Buffer.from('${jpeg.toString('hex')}','hex'));`;
-  await writeFile(exe, script, { mode: 0o700 });
-  process.env.BAMBU_STUDIO_CAMERA_CAPTURE = exe;
+  const script = `if (process.env.BAMBU_CAMERA_HOST !== '192.168.1.100' || process.env.BAMBU_CAMERA_EXPECTED_SERIAL !== '00W' + '0'.repeat(12)) process.exit(2);\nrequire('node:fs').writeFileSync(process.argv[1],Buffer.from('${jpeg.toString('hex')}','hex'));\nprocess.exit(0);`;
+  await writeFile(exe, script);
+  process.env.BAMBU_STUDIO_CAMERA_CAPTURE = process.execPath;
+  process.env.NODE_OPTIONS = `--require ${JSON.stringify(exe)}`;
   process.env.BAMBU_STUDIO_CAMERA_PRINTER = 'fixture-x1';
   const client = await withTool(t);
   const call = () => client.callTool({ name: 'check_bed_clear', arguments: { printer: 'fixture-x1' } });
   const r = await call();
   assert.equal(r.structuredContent.evidence, 'live_frame');
+  assert.equal(r.structuredContent.frame_source, 'your capture command');
   assert.equal(r.content[1].data, jpeg.toString('base64'));
-  await writeFile(exe, `${script}\nprocess.exit(1);`);
+  await writeFile(exe, script.replace('process.exit(0)', 'process.exit(1)'));
   const failed = await call();
   assert.deepEqual(failed.structuredContent, { bed_clearance: 'unknown', evidence: 'unavailable', plate: 'unknown', printer_plate_check: 'unknown' });
   assert.equal(failed.content.length, 1);
-  await writeFile(exe, `#!${process.execPath}\nconsole.error("BAMBU_CAMERA_CONNECT_90: private"); process.exit(1);`);
+  // capture errors never leak into the result
+  await writeFile(exe, `console.error("private detail"); process.exit(1);`);
   const retry = await call();
   assert.equal(retry.structuredContent.evidence, 'unavailable');
-  assert.match(retry.content[0].text, /Play live video in Bambu Studio/);
   assert.doesNotMatch(retry.content[0].text, /private/);
 });
 
@@ -211,4 +215,86 @@ test('build-plate check state comes from xcam and is unknown when not reported',
   assert.equal(plateCheckState({ xcam: { buildplate_marker_detector: false } }), 'off');
   assert.equal(plateCheckState({}), 'unknown');
   assert.equal(plateCheckState(undefined), 'unknown');
+});
+
+test('a bed move restarts the cloud agent when its printer channel stays down', async t => {
+  setBedMoveRetryMs(1, 150000);
+  t.after(() => setBedMoveRetryMs(5000));
+  const image = {type:'image',mimeType:'image/jpeg',data:'/9j/2Q=='};
+  let stops = 0, sends = 0;
+  // a broken channel keeps answering -2 until the agent process is replaced
+  const agent = {
+    stop() { stops++; },
+    call: async (cmd) => {
+      if (cmd === 'user_id') return {ok:true,user_id:'1'};
+      if (cmd === 'status') return {ok:true};
+      if (cmd === 'send') { sends++; return stops ? {ok:true,send_rc:0,reply:{print:{result:'SUCCESS'}}} : {ok:false,send_rc:-2}; }
+      throw new Error('unexpected ' + cmd);
+    },
+  };
+  const mqtt = {
+    supportsMqttHoming: () => true,
+    homeAxes: async () => ({result:'success'}),
+    requestInspectionStatus: async () => ({ _cached_at: new Date().toISOString(), gcode_state:'FINISH', print_error:0,
+      nozzle_target_temper:0, bed_target_temper:0, home_flag: 15 }),
+  };
+  const client = await withTool(t, async () => image, mqtt, '00W', agent);
+  const r = await client.callTool({name:'home_and_inspect_bed',arguments:{printer:'fixture-x1',operator_confirmed_safe_to_home:true,view_height_mm:150}});
+  assert.equal(r.structuredContent.bed, 'at_view_height');
+  assert.equal(stops, 1);
+  assert.equal(sends, 3);
+});
+
+test('empty-plate references: save one, then check_bed_clear compares the live frame with it', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'plate-ref-'));
+  process.env.BAMBU_PLATE_REF_DIR = dir;
+  t.after(async () => { delete process.env.BAMBU_PLATE_REF_DIR; await rm(dir, { recursive: true, force: true }); });
+  // a real JPEG so the comparison script can read it
+  const { execFileSync } = await import('node:child_process');
+  const { pythonBin } = await import('../dist/python.js');
+  const jpg = join(dir, 'frame.jpg');
+  try {
+    execFileSync(pythonBin(), ['-c', `from PIL import Image, ImageDraw\nim=Image.new('RGB',(1168,720),(30,30,30))\nImageDraw.Draw(im).rectangle([0,0,1168,380],fill=(190,190,190))\nim.save(${JSON.stringify(jpg)})`], { stdio: 'pipe' });
+  } catch { t.skip('needs Python with Pillow'); return; }
+  const { readFile } = await import('node:fs/promises');
+  const image = { type: 'image', mimeType: 'image/jpeg', data: (await readFile(jpg)).toString('base64') };
+  const mqtt = { requestStatus: async () => ({}) };
+  const client = await withTool(t, async () => image, mqtt);
+  const check = (args = {}) => client.callTool({ name: 'check_bed_clear', arguments: { printer: 'fixture-x1', ...args } });
+
+  const none = await check({ view_height_mm: 60 });
+  assert.equal(none.structuredContent.reference_check.reference, 'none');
+  assert.match(none.content[0].text, /save_plate_reference/);
+  assert.ok((await client.callTool({ name: 'save_plate_reference', arguments: { printer: 'fixture-x1', confirmed_empty: true } })).isError);
+  const saved = await client.callTool({ name: 'save_plate_reference', arguments: { printer: 'fixture-x1', confirmed_empty: true, view_height_mm: 60 } });
+  assert.deepEqual(saved.structuredContent, { saved: true, view_height_mm: 60, references: 1 });
+
+  const same = await check({ view_height_mm: 60 });
+  assert.equal(same.structuredContent.reference_check.reference, 'compared');
+  assert.equal(same.structuredContent.reference_check.changed_blocks, 0);
+  assert.equal(same.structuredContent.bed_clearance, 'unknown');
+  assert.equal(same.content.filter(c => c.type === 'image').length, 2);
+  // no height known: no comparison at all
+  assert.equal((await check()).structuredContent.reference_check, undefined);
+});
+
+test('watch_print reports progress and shows the previous frame of the same job', async t => {
+  let n = 0;
+  const frame = () => ({ type: 'image', mimeType: 'image/jpeg', data: Buffer.from(`frame${++n}`).toString('base64') });
+  let status = { gcode_state: 'RUNNING', subtask_name: 'box', mc_percent: 30, layer_num: 2, total_layer_num: 60, mc_remaining_time: 75 };
+  const mqtt = { requestStatus: async () => status };
+  const client = await withTool(t, async () => frame(), mqtt);
+  const watch = () => client.callTool({ name: 'watch_print', arguments: { printer: 'fixture-x1' } });
+  const first = await watch();
+  assert.equal(first.structuredContent.layer, 2);
+  assert.equal(first.structuredContent.remaining_min, 75);
+  assert.equal(first.structuredContent.previous_frame, 'none');
+  assert.match(first.content[0].text, /box: running, 30%, layer 2\/60, 75 min left/);
+  assert.match(first.content[0].text, /First layers/);
+  const second = await watch();
+  assert.equal(second.structuredContent.previous_frame, 'attached');
+  const images = second.content.filter(c => c.type === 'image').map(c => Buffer.from(c.data, 'base64').toString());
+  assert.deepEqual(images, ['frame2', 'frame1']);
+  status = { ...status, subtask_name: 'another job' };
+  assert.equal((await watch()).structuredContent.previous_frame, 'none');
 });

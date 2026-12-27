@@ -4,9 +4,11 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { pythonBin } from '../dist/python.js';
 import { mappingArrays, mappingObject, resolveMapping, selectionKey } from '../dist/ams-mapping.js';
 import { PrintRecipes } from '../dist/print-recipes.js';
-import { registerCloudTools } from '../dist/tools/cloud.js';
+import { registerCloudTools, setStartPollMs } from '../dist/tools/cloud.js';
+setStartPollMs(1);
 
 const none = { ams_id: 255, slot_id: 255 };
 
@@ -47,7 +49,7 @@ test('preflight_print and print_file map every filament of a multi-colour plate'
   const dir = await mkdtemp(join(tmpdir(), 'bambu-mapping-test-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const file = join(dir, 'two-colour.3mf');
-  execFileSync('python3', ['-c', `import json, zipfile, sys
+  execFileSync(pythonBin(), ['-c', `import json, zipfile, sys
 with zipfile.ZipFile(sys.argv[1], 'w') as z:
     z.writestr('Metadata/plate_1.gcode', '; fixture\\nG1 X0 Y0 Z0.2\\n')
     z.writestr('Metadata/project_settings.config', json.dumps({'filament_colour': ['#FFFFFF'] * 16}))
@@ -56,7 +58,7 @@ with zipfile.ZipFile(sys.argv[1], 'w') as z:
 `, file]);
   const tray = (id, color) => ({ id: String(id), tray_type: 'PLA', tray_color: `${color}FF` });
   // red in C2 (tray 9), green in A4 (tray 3)
-  const status = { _ams_age_seconds: 0, ams: { ams: [
+  const status = { gcode_state: 'IDLE', _ams_age_seconds: 0, ams: { ams: [
     { id: '0', tray: [tray(0, 'FFFFFF'), tray(3, '00AE42')] }, { id: '2', tray: [tray(1, 'D6001C')] }] } };
   const tools = new Map();
   const sent = [];
@@ -108,12 +110,12 @@ test('a single-filament plate still sends only the legacy slot', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'bambu-mapping-test-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const file = join(dir, 'one.3mf');
-  execFileSync('python3', ['-c', `import zipfile, sys
+  execFileSync(pythonBin(), ['-c', `import zipfile, sys
 with zipfile.ZipFile(sys.argv[1], 'w') as z:
     z.writestr('Metadata/plate_1.gcode', '; fixture\\n')
     z.writestr('Metadata/slice_info.config', '<config><plate><metadata key="index" value="1"/><filament id="1" type="PLA" color="#00AE42" used_g="3"/></plate></config>')
 `, file]);
-  const status = { _ams_age_seconds: 0, ams: { ams: [{ id: '0', tray: [{ id: '2', tray_type: 'PLA', tray_color: '00AE42FF' }] }] } };
+  const status = { gcode_state: 'IDLE', _ams_age_seconds: 0, ams: { ams: [{ id: '0', tray: [{ id: '2', tray_type: 'PLA', tray_color: '00AE42FF' }] }] } };
   const tools = new Map();
   const sent = [];
   registerCloudTools({ tool: (name, _d, _s, handler) => tools.set(name, handler), registerTool: (name, _c, handler) => tools.set(name, handler) }, {

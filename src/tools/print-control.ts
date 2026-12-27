@@ -2,14 +2,11 @@ import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { FleetManager, PrinterConnection } from "../fleet-manager.js";
 import { downloadFile } from "../ftp-client.js";
-import { execFile } from "child_process";
-import { promisify } from "util";
 import { tmpdir } from "os";
 import { join } from "path";
 import { mkdtemp, rm } from "fs/promises";
+import { readZipEntry, zipEntries } from "../zip.js";
 import { getSigningMaterial, SETUP_HINT } from "../signing.js";
-
-const unzip = promisify(execFile);
 
 /** Resolve the plate and AMS mapping before either SD print tool submits a job. */
 export async function resolveSdPrint(
@@ -35,22 +32,22 @@ export async function resolveSdPrint(
     let resolvedPlate: number;
     try {
       const remotePath = `${conn.mqtt.sd3mfDirectory(path)}/${file}`;
-      await download(conn.config.host, conn.config.accessCode, remotePath, archive);
-      const { stdout } = await unzip("unzip", ["-Z1", archive]);
-      const plates = stdout.split(/\r?\n/).flatMap((entry) => {
+      await download(conn.config, remotePath, archive);
+      const plates = (await zipEntries(archive)).flatMap((entry) => {
         const match = /^Metadata\/plate_([1-9]\d*)\.gcode$/.exec(entry);
         return match && Number.isSafeInteger(Number(match[1])) ? [Number(match[1])] : [];
       });
       resolvedPlate = plate ?? Math.min(...plates);
       if (!plates.includes(resolvedPlate)) throw new Error("No matching sliced plate");
-    } catch {
+    } catch (err) {
+      // a refused printer certificate (or a missing serial) says what to do; it isn't a wrong path
+      if (/BAMBU_TLS_INSECURE=1/.test((err as Error)?.message ?? "")) throw err;
       throw new Error("Could not verify the sliced 3MF plate on the printer. Check the SD path and plate number before retrying.");
     }
     if (!needsMapping) return { plate: resolvedPlate, ams_mapping };
 
     try {
-      const { stdout } = await unzip("unzip", ["-p", archive, `Metadata/plate_${resolvedPlate}.json`]);
-      const { filament_colors: colors, filament_ids: ids } = JSON.parse(stdout);
+      const { filament_colors: colors, filament_ids: ids } = JSON.parse((await readZipEntry(archive, `Metadata/plate_${resolvedPlate}.json`)).toString("utf8"));
       if (!Array.isArray(colors) || !Array.isArray(ids) || !ids.length || colors.length !== ids.length ||
           ids.some((id) => !Number.isInteger(id) || id < 0 || id > 255) || new Set(ids).size !== ids.length) {
         throw new Error("Invalid filament metadata");

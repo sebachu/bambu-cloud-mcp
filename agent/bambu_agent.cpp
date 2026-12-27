@@ -14,18 +14,24 @@
 //   {"id":4,"cmd":"print","dev":..,"ip":..,"file":..,"slot":0,"plate":1,"name":"..","level":true,"timelapse":false}
 //       multi-colour: add "ams_mapping":"[-1,9,-1,-1,3]","ams_mapping2":"[{\"ams_id\":255,...}]" (JSON arrays as
 //       strings, one entry per project filament, as Bambu Studio sends them); they replace "slot".
+//       "emmc":true stores the job on internal eMMC (no SD card); "cloud":true skips the local FTP route.
 //   {"id":5,"cmd":"tasks","dev":"SERIAL","limit":10}               -> cloud print history JSON
 //   {"id":7,"cmd":"firmware","dev":"SERIAL"}
 //   {"id":8,"cmd":"auth"}                                         -> Studio's MakerWorld login payload
 // Access code comes from env BAMBU_ACCESS_CODE (never on the command line / stdout).
-#include <dlfcn.h>
+#include "dl_compat.h"
+#include "json_fields.h"
+#ifndef _WIN32
 #include <arpa/inet.h>
-#include <atomic>
-#include <chrono>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <cctype>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -43,7 +49,10 @@
 using namespace BBL;
 using namespace std::chrono;
 
-#ifdef __APPLE__
+#if defined(_WIN32)
+static constexpr auto networking_lib = "\\plugins\\bambu_networking.dll";
+static constexpr auto source_lib = "\\plugins\\BambuSource.dll";
+#elif defined(__APPLE__)
 static constexpr auto networking_lib = "/plugins/libbambu_networking.dylib";
 static constexpr auto source_lib = "/plugins/libBambuSource.dylib";
 #else
@@ -54,7 +63,7 @@ static constexpr auto source_lib = "/plugins/libBambuSource.so";
 static void *net;
 template <class T> T sym(void *l, const char *n) {
     void *p = dlsym(l, n);
-    if (!p) { printf("{\"ok\":false,\"error\":\"missing symbol %s\"}\n", n); fflush(stdout); _Exit(3); }
+    if (!p) { printf("{\"ok\":false,\"error\":\"missing symbol %s\"}\n", n); fflush(stdout); quit(3); }
     return reinterpret_cast<T>(p);
 }
 #define NET(T, n) sym<T>(net, "bambu_network_" n)
@@ -74,34 +83,6 @@ static std::string esc(const std::string &s) {
         else o += c;
     }
     return o;
-}
-// tiny JSON field readers (inputs are produced by our own MCP, flat objects only)
-static std::string jstr(const std::string &j, const std::string &k, const std::string &def = "") {
-    auto p = j.find("\"" + k + "\"");
-    if (p == std::string::npos) return def;
-    p = j.find(':', p);
-    while (p < j.size() && (j[p] == ':' || j[p] == ' ')) p++;
-    if (p >= j.size()) return def;
-    if (j[p] != '"') {  // number / bool
-        auto e = j.find_first_of(",}", p);
-        return j.substr(p, e - p);
-    }
-    std::string o;
-    for (p++; p < j.size() && j[p] != '"'; p++) {
-        if (j[p] == '\\' && p + 1 < j.size()) {
-            p++;
-            if (j[p] == 'n') o += '\n'; else if (j[p] == 't') o += '\t'; else o += j[p];
-        } else o += j[p];
-    }
-    return o;
-}
-static long jnum(const std::string &j, const std::string &k, long def) {
-    std::string v = jstr(j, k, "");
-    return v.empty() ? def : atol(v.c_str());
-}
-static bool jbool(const std::string &j, const std::string &k, bool def) {
-    std::string v = jstr(j, k, "");
-    return v.empty() ? def : v == "true";
 }
 
 static void *agent;
@@ -204,7 +185,7 @@ static std::string firmware_of(const std::string &dev) {
 }
 
 static std::string conf_value(const std::string &cfg, const std::string &key) {
-    std::ifstream f(cfg + "/BambuStudio.conf");
+    std::ifstream f(fs_path(cfg + "/BambuStudio.conf"));
     std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     auto app = s.find("\"app\"");  // Studio's own settings block, not a preset's "version"
     return app == std::string::npos ? "" : jstr(s.substr(app), key);
@@ -325,7 +306,7 @@ static std::pair<bool, std::string> camera_frame(const std::string &cfg, const s
     }
     Close(t); Destroy(t); t = nullptr;
     if (!have_key || data.empty()) return {false, "\"error\":\"no keyframe\",\"rc\":" + std::to_string(rc) + ",\"tunnel\":\"" + esc(tunnel) + "\""};
-    std::ofstream f(out, std::ios::binary | std::ios::trunc);
+    std::ofstream f(fs_path(out), std::ios::binary | std::ios::trunc);
     f.write(data.data(), data.size());
     if (!f) return {false, "\"error\":\"write failed\""};
     return {true, "\"format\":\"" + std::string(fmt == FMT_JPEG ? "jpeg" : "h264") + "\",\"bytes\":" + std::to_string(data.size()) +
@@ -338,6 +319,23 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Usage: bambu_agent [--check-plugin]\n");
         return 2;
     }
+#ifdef _WIN32
+    const char *opt_in = getenv("BAMBU_WIN_AGENT");
+    if (!check_plugin && (!opt_in || std::strcmp(opt_in, "1") != 0)) {
+        fprintf(stderr, "Windows agent disabled. Set BAMBU_WIN_AGENT=1 to opt in.\n");
+        return 2;
+    }
+    // never HOME: BAMBU_CFG, else Studio's %APPDATA%\BambuStudio (read as UTF-16, kept as UTF-8 like Studio)
+    std::string cfg, res, appdata;
+    if (!env_u8("BAMBU_CFG", cfg)) {
+        if (!env_u8("APPDATA", appdata)) {
+            printf("{\"ok\":false,\"error\":\"set BAMBU_CFG or APPDATA to the Bambu Studio config folder\"}\n");
+            return 2;
+        }
+        cfg = appdata + "\\BambuStudio";
+    }
+    env_u8("BAMBU_RES", res);  // required below, after --check-plugin
+#else
     const char *home = getenv("HOME");
     if (!home && !getenv("BAMBU_CFG")) return 2;
 #ifdef __APPLE__
@@ -352,16 +350,38 @@ int main(int argc, char **argv) {
     std::string cfg = getenv("BAMBU_CFG") ? getenv("BAMBU_CFG") : std::string(home) + "/.var/app/com.bambulab.BambuStudio/config/BambuStudio";
     std::string res = getenv("BAMBU_RES") ? getenv("BAMBU_RES") : "/app/share/BambuStudio";
 #endif
+#endif
     net = dlopen((cfg + networking_lib).c_str(), RTLD_LAZY | RTLD_GLOBAL);
     if (!net) { printf("{\"ok\":false,\"error\":\"dlopen networking: %s\"}\n", esc(dlerror()).c_str()); return 2; }
     std::string version = NET(std::string (*)(), "get_version")();
 
     // Offline installation check. Return before creating an agent or starting discovery.
     if (check_plugin) {
+#ifdef _WIN32
+        // the camera's DLL chain (BambuSource -> live555, agora) under the restricted DLL search
+        void *src = dlopen((cfg + source_lib).c_str(), RTLD_LAZY | RTLD_LOCAL);
+        printf("{\"ok\":true,\"plugin\":\"%s\",\"source\":%s}\n", esc(version).c_str(),
+               src ? "true" : ("\"" + esc(dlerror()) + "\"").c_str());
+        quit(fflush(stdout) == 0 ? 0 : 1);  // BambuSource's dependencies may run threads: no DLL teardown
+#else
         printf("{\"ok\":true,\"plugin\":\"%s\"}\n", esc(version).c_str());
+#endif
         return 0;
     }
 
+#ifdef _WIN32
+    if (res.empty()) {
+        printf("{\"ok\":false,\"error\":\"BAMBU_RES must name Bambu Studio's resources folder\"}\n");
+        return 2;
+    }
+    const char *os_type = "windows";
+#else
+#ifdef __APPLE__
+    const char *os_type = "macos";
+#else
+    const char *os_type = "linux";
+#endif
+#endif
     agent = NET(void *(*)(std::string), "create_agent")(cfg + "/log");
     NET(int (*)(void *, std::string), "set_config_dir")(agent, cfg);
     NET(int (*)(void *), "init_log")(agent);
@@ -369,12 +389,7 @@ int main(int argc, char **argv) {
     std::string uuid = getenv("BAMBU_SLICER_UUID") ? getenv("BAMBU_SLICER_UUID") : "";
     NET(int (*)(void *, std::map<std::string, std::string>), "set_extra_http_header")(agent, {
         {"X-BBL-Client-Type", "slicer"}, {"X-BBL-Client-Name", "BambuStudio"},
-        {"X-BBL-Client-Version", getenv("BAMBU_CLIENT_VERSION") ? getenv("BAMBU_CLIENT_VERSION") : "02.09.02.65"},
-#ifdef __APPLE__
-        {"X-BBL-OS-Type", "macos"},
-#else
-        {"X-BBL-OS-Type", "linux"},
-#endif
+        {"X-BBL-Client-Version", getenv("BAMBU_CLIENT_VERSION") ? getenv("BAMBU_CLIENT_VERSION") : "02.09.02.65"}, {"X-BBL-OS-Type", os_type},
         {"X-BBL-Device-ID", uuid}, {"X-BBL-Language", "en"}});
     std::atomic<int> server{-1};
     NET(int (*)(void *, OnServerConnectedFn), "set_on_server_connected_fn")(agent, [&](int rc, int) { server = rc; });
@@ -476,7 +491,8 @@ int main(int argc, char **argv) {
             { std::lock_guard<std::mutex> g(mu); before = msg_count[dev]; last_print[dev].clear(); }
             int rc = send_cloud(dev, "{\"pushing\":{\"sequence_id\":\"1\",\"command\":\"pushall\",\"version\":1,\"push_target\":1}}");
             std::unique_lock<std::mutex> lk(mu);
-            cv.wait_for(lk, seconds(12), [&] { return !last_print[dev].empty() && msg_count[dev] > before; });
+            // wait for the full pushall reply: periodic deltas during a print arrive first and lack "sdcard"
+            cv.wait_for(lk, seconds(12), [&] { return msg_count[dev] > before && last_print[dev].find("\"sdcard\"") != std::string::npos; });
             std::string m = last_print[dev];
             lk.unlock();
             if (m.empty()) reply(id, false, "\"error\":\"no status from printer over cloud\",\"send_rc\":" + std::to_string(rc));
@@ -488,7 +504,7 @@ int main(int argc, char **argv) {
             { std::lock_guard<std::mutex> g(mu); before = msg_count[dev]; }
             int rc = send_cloud(dev, js);
             // collect the printer's reply (same command name) for a few seconds
-            std::string want = jstr(js, "command");
+            std::string want = jstr(jinner(js), "command");  // inside {"print":{..}}
             std::string got;
             std::unique_lock<std::mutex> lk(mu);
             cv.wait_for(lk, seconds(6), [&] {
@@ -547,7 +563,9 @@ int main(int argc, char **argv) {
             p.task_bed_leveling = jbool(line, "level", true); p.task_flow_cali = false; p.task_vibration_cali = false;
             p.task_layer_inspect = true; p.task_record_timelapse = jbool(line, "timelapse", false);
             p.task_timelapse_use_internal = false; p.extruder_cali_manual_mode = -1;
-            p.task_ext_change_assist = false; p.try_emmc_print = false;
+            p.task_ext_change_assist = false;
+            // printers without an SD card (X2D) store the job on internal eMMC; the MCP decides from the printer report
+            p.try_emmc_print = jbool(line, "emmc", false);
             std::string log;
             int last_st = -999;
             auto upd = [&](int st, int code, std::string msg) {
@@ -559,9 +577,13 @@ int main(int argc, char **argv) {
             typedef int (*StartFn)(void *, PrintParams, OnUpdateStatusFn, WasCancelledFn, OnWaitFn);
             int r = -1;
             std::string route, tried;
-            bool lan = !p.password.empty() && !p.dev_ip.empty();
+            // "cloud": skip the local route, e.g. without an SD card, where its FTP upload has nowhere to go (-2130)
+            bool lan = !p.password.empty() && !p.dev_ip.empty() && !jbool(line, "cloud", false);
             // A direct LAN print needs the printer's local MQTT port. When that port is not
             // reachable (printer on another network or VPN-only), use Bambu Cloud instead.
+#ifdef _WIN32
+            bool lan_reachable = lan;
+#else
             bool lan_reachable = false;
             if (lan) {
                 int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -575,6 +597,7 @@ int main(int argc, char **argv) {
                     close(fd);
                 }
             }
+#endif
             const char *forced_route = getenv("BAMBU_MAC_PRINT_ROUTE");
             if (forced_route && std::string(forced_route) == "cloud") lan_reachable = false;
             if (forced_route && std::string(forced_route) == "local" && lan) lan_reachable = true;
@@ -602,7 +625,14 @@ int main(int argc, char **argv) {
             // Studio's MediaPlayCtrl does, then read one keyframe through Bambu's own libBambuSource.
             // The URL carries session credentials, so it is never printed or returned.
             std::string out = jstr(line, "out");
-            if (dev.empty() || out.empty() || out[0] != '/') { reply(id, false, "\"error\":\"dev and absolute out path required\""); continue; }
+#ifdef _WIN32
+            // drive (C:\ or C:/) or UNC (\\server\share)
+            const bool absolute = out.size() >= 3 && ((std::isalpha((unsigned char)out[0]) && out[1] == ':' &&
+                                  (out[2] == '\\' || out[2] == '/')) || (out[0] == '\\' && out[1] == '\\'));
+#else
+            const bool absolute = !out.empty() && out[0] == '/';
+#endif
+            if (dev.empty() || !absolute) { reply(id, false, "\"error\":\"dev and absolute out path required\""); continue; }
             auto r = camera_frame(cfg, version, dev, out);
             reply(id, r.first, r.second);
         } else if (cmd == "user_id") {
@@ -619,5 +649,5 @@ int main(int argc, char **argv) {
         }
     }
     fflush(stdout);
-    _Exit(0);
+    quit(0);
 }

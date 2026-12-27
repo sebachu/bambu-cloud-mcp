@@ -1,7 +1,8 @@
+import net from "node:net";
 import * as mqtt from "mqtt";
-import { readFileSync } from "node:fs";
 import type { PrinterStatus } from "./types.js";
 import { getCloudAgent } from "./cloud-agent.js";
+import { insecureTls, printerTlsOptions, tlsFailureHint } from "./printer-ca.js";
 import {
   firstSignedSequenceId, getSigningMaterial, SETUP_HINT, signedEnvelope, trustInstallBody,
 } from "./signing.js";
@@ -25,17 +26,6 @@ export function isPreparing(status: any): boolean {
     (status?.gcode_state === "RUNNING" && Number(status?.mc_percent) === 0);
 }
 
-/** Verify both the manufacturer's LAN CA and the configured printer identity when a CA is supplied. */
-export function mqttTlsOptions(deviceId: string, caFile = process.env.BAMBU_MQTT_CA): mqtt.IClientOptions & Pick<import("node:tls").ConnectionOptions, "checkServerIdentity"> {
-  if (!caFile) return { rejectUnauthorized: false }; // Preserve existing setups until explicitly configured.
-  return {
-    ca: readFileSync(caFile),
-    rejectUnauthorized: true,
-    checkServerIdentity: (_hostname, cert) =>
-      deviceId && cert.subject.CN === deviceId ? undefined : new Error("Unexpected Bambu printer certificate identity"),
-  };
-}
-
 export class BambuMQTTClient {
   private client: mqtt.MqttClient | null = null;
   private config: MQTTConfig;
@@ -54,6 +44,8 @@ export class BambuMQTTClient {
   }
 
   async connect(): Promise<void> {
+    // throws for a printer without a serial, before any socket opens
+    const tlsOptions = printerTlsOptions(this.config.deviceId) as mqtt.IClientOptions; // mqtt.js passes them to tls.connect
     if (this.client) {
       try {
         this.client.end(true);
@@ -62,7 +54,6 @@ export class BambuMQTTClient {
       this.connected = false;
     }
 
-    const tls = mqttTlsOptions(this.config.deviceId);
     return new Promise((resolve, reject) => {
       let settled = false;
 
@@ -84,7 +75,7 @@ export class BambuMQTTClient {
         protocol: "mqtts",
         username: this.config.username,
         password: this.config.password,
-        ...tls,
+        ...tlsOptions,
         reconnectPeriod: 0,
         connectTimeout: 10000,
       };
@@ -129,9 +120,7 @@ export class BambuMQTTClient {
                 Number.isFinite(status.bed_target_temper)) {
               this.inspectionStatus = { ...status, _cached_at: new Date().toISOString() };
             }
-            this.lastStatus = { ...this.lastStatus, ...status };
-            this.lastStatusTime = Date.now();
-            if (status.ams !== undefined) this.lastAmsTime = Array.isArray(status.ams?.ams) ? this.lastStatusTime : 0;
+            this.mergeReport(status);
           }
         } catch {}
       });
@@ -169,18 +158,20 @@ export class BambuMQTTClient {
 
       this.client.on("reconnect", () => {
         console.error(`MQTT reconnecting to ${this.config.host}...`);
+        insecureTls(); // mqtt.js reconnects with the same options, so warn again when they are unverified
       });
     });
   }
 
   private enhanceError(err: Error): Error {
-    const msg = err.message || "";
+    const msg = tlsFailureHint(err) || "";
     if (msg.includes("ECONNRESET") || msg.includes("connack timeout")) {
       return new Error(
         `${msg}. Bambu printers allow only one MQTT client — close BambuStudio, OrcaSlicer, or Home Assistant and retry.`,
+        { cause: err },
       );
     }
-    return err;
+    return msg === err.message ? err : new Error(msg, { cause: err });
   }
 
   disconnect(): void {
@@ -322,10 +313,42 @@ export class BambuMQTTClient {
 
   // === Status ===
 
+  /** Set when the printer's MQTT port was unreachable at connect: reports then come through the cloud agent. */
+  viaCloud = false;
+
   async requestStatus(): Promise<PrinterStatus> {
+    if (this.viaCloud) {
+      const cloud = await this.requestCloudStatus();
+      if (!cloud) throw new Error("The printer is not reachable on the LAN and no full status report came through Bambu Cloud.");
+      return cloud;
+    }
     await this.sendCommand("pushing.pushall", {}, false);
     await new Promise((r) => setTimeout(r, 2000));
     return this.getCachedStatus();
+  }
+
+  /** Overridable in tests. */
+  statusAgent: () => { call(cmd: string, args: Record<string, unknown>, timeoutMs?: number): Promise<any> } | undefined =
+    getCloudAgent;
+
+  /**
+   * A full report (with sdcard, which print routing needs) through the cloud agent, or null. Sets no access
+   * code: status doesn't need one, and changing it restarts the agent shared with other printers.
+   */
+  async requestCloudStatus(): Promise<PrinterStatus | null> {
+    const agent = this.statusAgent();
+    if (!agent || !this.config.deviceId) return null;
+    const r = await agent.call("status", { dev: this.config.deviceId }, 30000).catch(() => null);
+    const status = r?.ok ? r.message?.print : undefined;
+    if (!status || typeof status !== "object" || typeof status.gcode_state !== "string" || !("sdcard" in status)) return null;
+    this.mergeReport(status);
+    return this.getCachedStatus();
+  }
+
+  private mergeReport(status: any): void {
+    this.lastStatus = { ...this.lastStatus, ...status };
+    this.lastStatusTime = Date.now();
+    if (status.ams !== undefined) this.lastAmsTime = Array.isArray(status.ams?.ams) ? this.lastStatusTime : 0;
   }
 
   /** Never certify homing from fields merged across separate MQTT messages. */
@@ -643,4 +666,19 @@ export class BambuMQTTClient {
       obj_list: objectIds,
     });
   }
+}
+
+/**
+ * Whether a TCP connection to the printer's MQTT port opens. MQTT errors can't tell "off this network" from
+ * "busy or refused": mqtt.js's 10 s connack timer starts before the socket, so an unroutable host also ends
+ * in "connack timeout".
+ */
+export function lanReachable(host: string, port = 8883, timeoutMs = 3000): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = net.connect({ host, port });
+    const done = (ok: boolean) => { socket.destroy(); resolve(ok); };
+    socket.setTimeout(timeoutMs, () => done(false));
+    socket.once("connect", () => done(true));
+    socket.once("error", () => done(false));
+  });
 }
